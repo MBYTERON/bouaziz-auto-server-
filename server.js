@@ -17,11 +17,77 @@ const DEFAULT_ADMIN_CODE = '003916A';
 const RESET_ADMIN_CODE = process.env.RESET_ADMIN_CODE || '';     // emergency: set + restart → admin code = this value for the current month
 const MAX_BODY = 40 * 1024 * 1024;
 fs.mkdirSync(DATA_DIR, { recursive: true });
-
-/* ---------- tiny JSON store (atomic writes) ---------- */
 const file = n => path.join(DATA_DIR, n);
+
+
+/* ---------- free persistence: automatic backup to a PRIVATE GitHub repository ----------
+ * Render's free plan wipes the disk on every restart. Set these environment variables and the server
+ * saves its data files to your repo and restores them by itself at start-up:
+ *   GITHUB_TOKEN  a token with "Contents: read & write" on that repo     GITHUB_REPO  owner/name   (e.g. salah/bouaziz-data)
+ *   GITHUB_BRANCH (optional, default main)                               GITHUB_DIR   (optional, default bouaziz-data)
+ */
+const GH = { token: process.env.GITHUB_TOKEN || '', repo: (process.env.GITHUB_REPO || '').trim(), branch: process.env.GITHUB_BRANCH || 'main', dir: (process.env.GITHUB_DIR || 'bouaziz-data').replace(/^\/+|\/+$/g, ''), api: (process.env.GITHUB_API || 'https://api.github.com').replace(/\/+$/, '') };
+const BACKUP_FILES = { 'state.json': 20000, 'inquiries.json': 4000, 'secrets.json': 4000, 'codes.json': 4000 };   // file → debounce (ms)
+const Backup = {
+  on: !!(GH.token && GH.repo), timers: {}, shas: {}, chain: Promise.resolve(), last: '',
+  async call(method, url, body, accept) {
+    const r = await fetch(GH.api + url, { method, headers: Object.assign({ Authorization: 'Bearer ' + GH.token, 'User-Agent': 'bouaziz-auto', 'X-GitHub-Api-Version': '2022-11-28', Accept: accept || 'application/vnd.github+json' }, body ? { 'Content-Type': 'application/json' } : {}), body: body ? JSON.stringify(body) : undefined });
+    return r;
+  },
+  async list() {         // sha of every file already in the repo folder
+    const r = await Backup.call('GET', '/repos/' + GH.repo + '/contents/' + GH.dir + '?ref=' + encodeURIComponent(GH.branch));
+    if (r.status === 404) return {};
+    if (!r.ok) throw new Error('list ' + r.status);
+    const out = {}; (await r.json()).forEach(x => { out[x.name] = x.sha; }); return out;
+  },
+  async restore() {
+    if (!Backup.on) return;
+    try {
+      Backup.shas = await Backup.list(); let n = 0;
+      for (const f of Object.keys(BACKUP_FILES)) {
+        if (!Backup.shas[f] || fs.existsSync(file(f))) continue;      // never overwrite files that are already on disk
+        const r = await Backup.call('GET', '/repos/' + GH.repo + '/contents/' + GH.dir + '/' + f + '?ref=' + encodeURIComponent(GH.branch), null, 'application/vnd.github.raw+json');
+        if (!r.ok) throw new Error('get ' + f + ' ' + r.status);
+        fs.writeFileSync(file(f), Buffer.from(await r.arrayBuffer())); n++;
+      }
+      console.log('[backup] GitHub connected (' + GH.repo + ') — restored ' + n + ' file(s)');
+    } catch (e) { Backup.last = String(e.message || e); console.error('[backup] restore failed: ' + Backup.last + ' — check GITHUB_TOKEN / GITHUB_REPO'); }
+  },
+  queue(name) {
+    if (!Backup.on || !(name in BACKUP_FILES)) return;
+    clearTimeout(Backup.timers[name]);
+    Backup.timers[name] = setTimeout(() => Backup.push(name), BACKUP_FILES[name]);
+  },
+  push(name) {
+    delete Backup.timers[name];
+    Backup.chain = Backup.chain.then(async () => {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          let content; try { content = fs.readFileSync(file(name)); } catch (e) { return; }
+          const body = { message: 'backup ' + name + ' ' + new Date().toISOString(), content: content.toString('base64'), branch: GH.branch };
+          if (Backup.shas[name]) body.sha = Backup.shas[name];
+          const r = await Backup.call('PUT', '/repos/' + GH.repo + '/contents/' + GH.dir + '/' + name, body);
+          if (r.ok) { Backup.shas[name] = (await r.json()).content.sha; Backup.last = ''; return; }
+          if (r.status === 409 || r.status === 422) { Backup.shas = await Backup.list(); continue; }   // stale sha → refresh and retry
+          throw new Error('put ' + name + ' ' + r.status);
+        } catch (e) { Backup.last = String(e.message || e); console.error('[backup] ' + Backup.last); await new Promise(ok => setTimeout(ok, 3000)); }
+      }
+    });
+    return Backup.chain;
+  },
+  async flush() { const names = Object.keys(Backup.timers); names.forEach(n => clearTimeout(Backup.timers[n])); await Promise.all(names.map(n => Backup.push(n))); await Backup.chain; }
+};
+let shuttingDown = false;
+['SIGTERM', 'SIGINT'].forEach(sig => process.on(sig, async () => {
+  if (shuttingDown) return; shuttingDown = true;
+  const t = setTimeout(() => process.exit(0), 9000); try { await Backup.flush(); } catch (e) {} clearTimeout(t); process.exit(0);
+}));
+
+async function main() {
+await Backup.restore();
+/* ---------- tiny JSON store (atomic writes) ---------- */
 function readJSON(n, d) { try { return JSON.parse(fs.readFileSync(file(n), 'utf8')); } catch (e) { return d; } }
-function writeJSON(n, v) { const tmp = file(n) + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(v)); fs.renameSync(tmp, file(n)); }
+function writeJSON(n, v) { const tmp = file(n) + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(v)); fs.renameSync(tmp, file(n)); Backup.queue(n); }
 let DB = readJSON('state.json', { rev: 0, state: null });
 let SECRETS = readJSON('secrets.json', {});
 let SESSIONS = readJSON('sessions.json', {});
@@ -85,7 +151,7 @@ const codeRows = () => ((DB.state && DB.state.employees) || [{ id: 'e1', name: '
 async function api(req, res, url) {
   const ip = req.socket.remoteAddress || '?';
   const p = url.pathname;
-  if (p === '/api/ping') return send(res, 200, { ok: true, server: true, rev: DB.rev, codes: true });
+  if (p === '/api/ping') return send(res, 200, { ok: true, server: true, rev: DB.rev, codes: true, backup: Backup.on });
 
   /* ---- public (customer site) ---- */
   if (p === '/api/ba/ping') return send(res, 200, { service: 'bouaziz-inquiries' });
@@ -202,3 +268,5 @@ const server = http.createServer(async (req, res) => {
   } catch (err) { send(res, err.message === 'too large' ? 413 : 400, { err: err.message }); }
 });
 server.listen(PORT, () => console.log('BOUAZIZ AUTO  →  customers: http://localhost:' + PORT + '   |   manager: http://localhost:' + PORT + '/admin   |   month ' + monthNow()));
+}
+main();
